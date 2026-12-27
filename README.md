@@ -23,10 +23,23 @@ It takes less than a minute to deploy the complete FirewallFalcon Manager on you
 
 ### Primary Method (Recommended)
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/goodyrussia/FirewallFalcon-Manager/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/karyan779/ttakssh/main/install.sh)
 ```
 
 *(Once installed, simply type `menu` in your terminal to launch the interface!)*
+
+### Local clone and test
+
+For a safe clone and syntax check before making system changes, see [`LOCAL_RUN.md`](LOCAL_RUN.md) or run:
+
+```bash
+git clone https://github.com/karyan779/ttakssh.git ~/ttakssh-local
+cd ~/ttakssh-local
+chmod 755 run-local.sh
+bash ./run-local.sh
+```
+
+The helper's default mode does not install anything. The explicit `--install` mode requires root and confirmation because the installer can replace SSH configuration and restart SSH.
 
 ---
 

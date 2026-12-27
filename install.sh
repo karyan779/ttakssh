@@ -9,26 +9,15 @@ fi
 
 echo "Installing FirewallFalcon Manager..."
 
-# URLs (IPv4 forced to avoid GitHub IPv6 issues)
-MENU_URL="https://raw.githubusercontent.com/goodyrussia/FirewallFalcon-Manager/main/menu.sh"
-SSHD_URL="https://raw.githubusercontent.com/goodyrussia/FirewallFalcon-Manager/main/ssh"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MENU_SOURCE="$SCRIPT_DIR/menu.sh"
+SSHD_SOURCE="$SCRIPT_DIR/ssh"
 
-# Helper to download files (supports both curl and wget)
-download_file() {
-    local dest=$1
-    local url=$2
-    if command -v curl &> /dev/null; then
-        curl -sL -o "$dest" "$url"
-    elif command -v wget &> /dev/null; then
-        wget -q -O "$dest" "$url"
-    else
-        echo "Error: Neither curl nor wget is installed."
-        exit 1
-    fi
-}
+[[ -f "$MENU_SOURCE" ]] || { echo "Error: menu.sh is missing from $SCRIPT_DIR."; exit 1; }
+[[ -f "$SSHD_SOURCE" ]] || { echo "Error: ssh is missing from $SCRIPT_DIR."; exit 1; }
 
 # Install menu
-download_file /usr/local/bin/menu "$MENU_URL"
+install -m 0755 "$MENU_SOURCE" /usr/local/bin/menu
 chmod +x /usr/local/bin/menu
 
 echo "Applying FirewallFalcon SSH configuration..."
@@ -40,7 +29,7 @@ BACKUP="/etc/ssh/sshd_config.backup.$(date +%F-%H%M%S)"
 cp "$SSHD_CONFIG" "$BACKUP"
 
 # Download FirewallFalcon SSH config
-download_file "$SSHD_CONFIG" "$SSHD_URL"
+install -m 0600 "$SSHD_SOURCE" "$SSHD_CONFIG"
 chmod 600 "$SSHD_CONFIG"
 
 # Validate SSH config (silent)

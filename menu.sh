@@ -64,6 +64,10 @@ LEGACY_BANDWIDTH_DIR="/usr/local/bin/firewallfalcon-bandwidth"
 TRIAL_CLEANUP_SCRIPT="/usr/local/bin/firewallfalcon-trial-cleanup.sh"
 LOGIN_INFO_SCRIPT="/usr/local/bin/firewallfalcon-login-info.sh"
 SSHD_FF_CONFIG="/etc/ssh/sshd_config.d/firewallfalcon.conf"
+WS_DIR="$DB_DIR/websocket"
+WS_SCRIPT="$WS_DIR/websocket-ssh.py"
+WS_SERVICE_FILE="/etc/systemd/system/firewallfalcon-websocket.service"
+WS_PORT_FILE="$WS_DIR/port"
 
 # --- ZiVPN Variables ---
 ZIVPN_DIR="/etc/zivpn"
@@ -3778,6 +3782,127 @@ show_banner() {
     echo -e "${C_BLUE}   ─────────────────────────────────────────────────────────${C_RESET}"
 }
 
+install_websocket_ssh() {
+    clear; show_banner
+    echo -e "${C_TITLE}--- WebSocket SSH (license-free) ---${C_RESET}"
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo -e "${C_BLUE}Installing Python 3...${C_RESET}"
+        ff_pkg_install python3 || { echo -e "${C_RED}❌ Python 3 installation failed.${C_RESET}"; press_enter; return; }
+    fi
+    local port
+    read -r -p "👉 WebSocket listen port [8080]: " port
+    port=${port:-8080}
+    [[ "$port" =~ ^[1-9][0-9]{1,4}$ && "$port" -le 65535 ]] || { echo -e "${C_RED}❌ Invalid port.${C_RESET}"; press_enter; return; }
+    if ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\])${port}$"; then
+        echo -e "${C_RED}❌ Port $port is already in use.${C_RESET}"
+        press_enter
+        return
+    fi
+    mkdir -p "$WS_DIR"
+    cat > "$WS_SCRIPT" <<'PYEOF'
+#!/usr/bin/env python3
+import base64, hashlib, select, socket, struct, sys, threading
+TARGET=('127.0.0.1',22); BUF=65536
+def read_headers(c):
+    data=b''
+    while b'\r\n\r\n' not in data and len(data)<16384:
+        part=c.recv(4096)
+        if not part: return None
+        data+=part
+    return data
+def frame(data):
+    n=len(data)
+    if n<126: return b'\x82'+bytes([n])+data
+    if n<=65535: return b'\x82\x7e'+struct.pack('!H',n)+data
+    return b'\x82\x7f'+struct.pack('!Q',n)+data
+def ws_frame(c,pending):
+    while len(pending)<2:
+        x=c.recv(BUF)
+        if not x: return None,pending
+        pending+=x
+    a,b=pending[0],pending[1]; op=a&15; n=b&127; off=2
+    if n==126:
+        while len(pending)<4: pending+=c.recv(BUF)
+        n=struct.unpack('!H',pending[2:4])[0]; off=4
+    elif n==127:
+        while len(pending)<10: pending+=c.recv(BUF)
+        n=struct.unpack('!Q',pending[2:10])[0]; off=10
+    if not b&128: return None,pending
+    while len(pending)<off+4+n:
+        x=c.recv(BUF)
+        if not x: return None,pending
+        pending+=x
+    key=pending[off:off+4]; start=off+4
+    data=bytes(v^key[i%4] for i,v in enumerate(pending[start:start+n]))
+    return (op,data),pending[start+n:]
+def handle(c):
+    try:
+        raw=read_headers(c)
+        if not raw: return
+        h={}
+        for line in raw.decode('latin1','ignore').split('\r\n')[1:]:
+            if ':' in line:
+                k,v=line.split(':',1); h[k.strip().lower()]=v.strip()
+        key=h.get('sec-websocket-key')
+        if not key: return
+        accept=base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+        c.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n').encode())
+        s=socket.create_connection(TARGET,10); pending=b''
+        try:
+            while True:
+                r,_,_=select.select([c,s],[],[],60)
+                if c in r:
+                    item,pending=ws_frame(c,pending)
+                    if not item or item[0]==8: break
+                    if item[0] in (1,2): s.sendall(item[1])
+                if s in r:
+                    data=s.recv(BUF)
+                    if not data: break
+                    c.sendall(frame(data))
+        finally: s.close()
+    except Exception: pass
+    finally: c.close()
+def main():
+    port=int(sys.argv[1]); srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); srv.bind(('0.0.0.0',port)); srv.listen(128)
+    while True:
+        c,_=srv.accept(); threading.Thread(target=handle,args=(c,),daemon=True).start()
+if __name__=='__main__': main()
+PYEOF
+    chmod 0755 "$WS_SCRIPT"
+    python3 -m py_compile "$WS_SCRIPT" || { echo -e "${C_RED}❌ WebSocket module validation failed.${C_RESET}"; press_enter; return; }
+    printf '%s\n' "$port" > "$WS_PORT_FILE"
+    cat > "$WS_SERVICE_FILE" <<EOF
+[Unit]
+Description=FirewallFalcon WebSocket SSH bridge
+After=network.target ssh.service sshd.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 $WS_SCRIPT $port
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now firewallfalcon-websocket.service
+    check_and_open_firewall_port "$port" tcp || true
+    if systemctl is-active --quiet firewallfalcon-websocket.service; then
+        echo -e "${C_GREEN}✅ WebSocket SSH is listening on port $port.${C_RESET}"
+        echo -e "${C_DIM}Use WebSocket mode in the client; SSH target is your VPS and port $port.${C_RESET}"
+    else
+        echo -e "${C_RED}❌ WebSocket service failed. Check: journalctl -u firewallfalcon-websocket -n 50 --no-pager${C_RESET}"
+    fi
+    press_enter
+}
+
+remove_websocket_ssh() {
+    systemctl disable --now firewallfalcon-websocket.service >/dev/null 2>&1 || true
+    rm -f "$WS_SERVICE_FILE" "$WS_SCRIPT" "$WS_PORT_FILE"
+    systemctl daemon-reload
+    echo -e "${C_GREEN}✅ FirewallFalcon WebSocket SSH removed.${C_RESET}"
+    press_enter
+}
+
 protocol_menu() {
     while true; do
         show_banner
@@ -3813,6 +3938,9 @@ protocol_menu() {
         echo -e "     ${C_ACCENT}--- 💻 MANAGEMENT PANELS ---${C_RESET}"
         printf "     ${C_CHOICE}[12]${C_RESET} %-45s %s\n" "💻 Install X-UI / 3X-UI Panel" "$xui_status"
         printf "     ${C_CHOICE}[13]${C_RESET} %-45s\n" "🗑️ Uninstall X-UI / 3X-UI Panel"
+        local ws_status; if systemctl is-active --quiet firewallfalcon-websocket.service; then ws_status="${C_STATUS_A}(Active on $(cat "$WS_PORT_FILE" 2>/dev/null || echo '?'))${C_RESET}"; else ws_status="${C_STATUS_I}(Inactive)${C_RESET}"; fi
+        printf "     ${C_CHOICE}[14]${C_RESET} %-45s %s\n" "🌐 Install/Manage WebSocket SSH" "$ws_status"
+        printf "     ${C_CHOICE}[15]${C_RESET} %-45s\n" "🗑️ Uninstall WebSocket SSH"
         
         echo -e "   ${C_DIM}~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~${C_RESET}"
         echo -e "     ${C_WARN}[ 0]${C_RESET} ↩️ Return"
@@ -3829,6 +3957,8 @@ protocol_menu() {
             9) nginx_proxy_menu ;;
             10) install_zivpn; press_enter ;; 11) uninstall_zivpn; press_enter ;;
             12) install_panel_menu; press_enter ;; 13) uninstall_xui_panel; press_enter ;;
+            14) install_websocket_ssh ;;
+            15) remove_websocket_ssh ;;
             0) return ;;
             *) invalid_option ;;
         esac
